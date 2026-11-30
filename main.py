@@ -10,6 +10,7 @@
 """
 import argparse
 import json
+import re
 import sys
 import traceback
 from datetime import datetime, timedelta, timezone
@@ -99,12 +100,24 @@ def telegram(cfg, text):
         print(f"[telegram] 실패: {type(e).__name__}")  # URL에 봇토큰 포함 → 메시지 출력 금지
 
 
+_SECRET_KEY_RE = re.compile(r"(KEY|SECRET|TOKEN|PASS|SHEET_ID|CHAT_ID)$", re.I)
+
+
 def _redact(text, cfg):
-    """공개 저장소 로그 대비: 설정값(키·토큰)이 출력에 섞이면 가림."""
-    for k in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "NAVER_CLIENT_SECRET", "TELEGRAM_BOT_TOKEN", "SHEET_ID"):
-        v = cfg.get(k)
-        if v and len(str(v)) > 6:
-            text = text.replace(str(v), "***")
+    """공개 저장소 로그·시트 오류 셀 대비: 비밀스러운 설정값이 출력에 섞이면 가림.
+    고정 목록이 아니라 이름이 KEY/SECRET/TOKEN/PASS/SHEET_ID/CHAT_ID로 끝나는 모든 값 + 서비스계정 private_key.
+    (2026-10-30 DART 접속 오류 메시지에 URL 쿼리의 DART_API_KEY가 그대로 실행로그 셀에 남은 사고의 재발 방지.)"""
+    vals = []
+    for k, v in (cfg or {}).items():
+        if isinstance(v, dict):
+            for kk, vv in v.items():
+                if isinstance(vv, str) and ("key" in kk.lower() or "secret" in kk.lower()):
+                    vals.append(vv)
+        elif isinstance(v, str) and _SECRET_KEY_RE.search(str(k)):
+            vals.append(v)
+    for v in sorted({v for v in vals if len(v) > 6}, key=len, reverse=True):
+        text = text.replace(v, "***")
+    text = re.sub(r"(crtfc_key|client_secret|api_key|apikey|key|token)=([^&\s'\"]+)", r"\1=***", text, flags=re.I)
     return text
 
 
@@ -468,7 +481,7 @@ def run_measure(cfg, sheet):
             summ.append(out + [line[5].get("clusters", ""), ts])
     sheet.replace_body("요약", summ)
     _snapshot_returns(sheet, t)
-    sheet.append("실행로그", [[ts, "measure", "", "", "", n_upd, "", "; ".join(errs)[:500]]])
+    sheet.append("실행로그", [[ts, "measure", "", "", "", n_upd, "", _redact("; ".join(errs), cfg)[:500]]])
     print(f"[measure] 갱신 {n_upd}행, 오류 {len(errs)}")
     if summ:
         msg = [f"[신호검증 일일요약] {ts}", "1차지표=5d 사건단위 평균 / 적중률 / 주클러스터 t (N, 주수)"]
