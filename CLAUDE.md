@@ -19,6 +19,7 @@
 - 공개 저장소라 Actions 분 한도 영향 없음 — 비용 병목은 **LLM API 예산(월 $100, Claude Max 크레딧)**. 매 실행 토큰·추정비용이 시트 `실행로그`와 `_state.usage_YYYY-MM`에 누적, 18시 요약에 월말 추정 표시.
 - Secrets: `CONFIG_JSON`(키·시트ID·모델 설정, 형식은 config.example.json), `PRIVATE_PROMPT`, `PRIVATE_UNIVERSE`. 로컬 비공개 파일은 `private/`(gitignore).
 - 파일 역할표는 README "구조" 참고. DART 공시 신호는 `dart-v1` 스트림(표본 외 추적).
+- `COLLECT_PAUSED: "1"`(signal.yml env, 2026-12-18~): H1 뉴스 수집·LLM 호출만 정지, 18시 DART·측정·요약은 계속. 수집 단계 실패는 18시 단계를 막지 않는다(main.py). DART는 최근 3일 따라잡기. 경위는 README "운영 기록".
 
 ## 수정 절차
 1. 로컬 점검 통과: `python tests/test_offline.py` → `python main.py collect --dry-run --mock-llm tests/mock_llm.json`

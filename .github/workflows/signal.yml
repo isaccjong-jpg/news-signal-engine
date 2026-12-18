@@ -30,4 +30,6 @@ jobs:
           PRIVATE_PROMPT: ${{ secrets.PRIVATE_PROMPT }}
           PRIVATE_UNIVERSE: ${{ secrets.PRIVATE_UNIVERSE }}
           TZ: Asia/Seoul
+          # H1(뉴스→LLM) 수집 일시정지. 2026-12-18 11:07 KST LLM 크레딧 소진으로 중단 → 1/15 판정은 그때까지 표본으로. 재개 = 이 줄 삭제.
+          COLLECT_PAUSED: "1"
         run: python main.py ${{ github.event.inputs.mode || 'auto' }}

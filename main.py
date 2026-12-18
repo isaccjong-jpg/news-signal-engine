@@ -337,40 +337,53 @@ def _snapshot_returns(sheet, t):
 
 
 DART_VERSION = "dart-v1"
+DART_LOOKBACK_DAYS = 3  # 18시 실행이 빠진 날(LLM 크레딧 소진·장애 등)의 공시를 다음 실행이 받아 적는다. 월 단위 dedupe라 중복 없음.
 
 
 def run_dart(cfg, sheet, t):
-    """당일 접수 DART 기업행동 공시 → 신호로그·측정 행(버전 dart-v1). 측정은 기존 run_measure가 수행. 하루 1회(18시)."""
+    """최근 DART_LOOKBACK_DAYS일 접수 DART 기업행동 공시 → 신호로그·측정 행(버전 dart-v1). 측정은 기존 run_measure가 수행. 하루 1회(18시).
+    따라잡기 날(어제·그제)의 신호시각은 그날 18:00으로 적어 기준일(다음 거래일)이 정상 실행과 같게 한다. 신호시점가는 그 시각 값이 아니므로 비운다."""
     import dart
-    ts = t.strftime("%Y-%m-%d %H:%M")
-    d = t.strftime("%Y%m%d")
-    try:
-        events = dart.fetch_events(cfg, d)
-    except Exception as e:
-        sheet.append("실행로그", [[ts, "dart", "", "", "", "", "", _redact(f"{e}", cfg)[:300], ""]])
-        return 0
+    ts_run = t.strftime("%Y-%m-%d %H:%M")
     seen = sheet.get_state("dart_seen", {}) or {}
     cutoff = (t - timedelta(days=60)).strftime("%Y%m%d")
     seen = {k: v for k, v in seen.items() if v >= cutoff}
     snap = _Snap()
-    sig_rows, meas_rows = [], []
-    for i, ev in enumerate(events):
-        key = f"{ev['code']}_{ev['kind']}_{d[:6]}"  # 같은 종목·분류·월 1회(정정 공시 중복 방지 — 백테스트와 동일)
-        if key in seen:
+    sig_rows, meas_rows, errs, n_events, n_catchup = [], [], [], 0, 0
+    for back in range(DART_LOOKBACK_DAYS - 1, -1, -1):  # 오래된 날부터
+        day = t - timedelta(days=back)
+        d = day.strftime("%Y%m%d")
+        try:
+            events = dart.fetch_events(cfg, d)
+        except Exception as e:
+            errs.append(f"{d}:{_redact(f'{e}', cfg)[:120]}")
             continue
-        seen[key] = d
-        sid = f"D{t.strftime('%y%m%d')}-{ev['kind'][:4].lower()}{i}"
-        link = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={ev['rcept_no']}"
-        sig_rows.append([sid, ts, f"DART_{ev['kind']}_{ev['code']}_{d}", "기업_공시", f"{ev['corp']} {ev['report']}", 3, 20,
-                         "장외", ev["report"], link, "dart", DART_VERSION])
-        meas_rows.append([f"{sid}-0", sid, ts, "기업_공시", f"{ev['corp']} {ev['report']}", ev["direction"], 3,
-                          ev["code"], ev["corp"], ev["kind"], DART_VERSION] + [""] * 16 + ["대기", ts]
-                         + [snap.get(ev["code"])[0], snap.get("KOSPI")[0], snap.get("SPX")[0]] + [""] * 6)
+        n_events += len(events)
+        catchup = back > 0
+        ts = day.strftime("%Y-%m-%d 18:00") if catchup else ts_run
+        for i, ev in enumerate(events):
+            key = f"{ev['code']}_{ev['kind']}_{d[:6]}"  # 같은 종목·분류·월 1회(정정 공시 중복 방지 — 백테스트와 동일)
+            if key in seen:
+                continue
+            seen[key] = d
+            n_catchup += int(catchup)
+            sid = f"D{day.strftime('%y%m%d')}-{ev['kind'][:4].lower()}{i}"
+            link = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={ev['rcept_no']}"
+            sig_rows.append([sid, ts, f"DART_{ev['kind']}_{ev['code']}_{d}", "기업_공시", f"{ev['corp']} {ev['report']}", 3, 20,
+                             "장외", ev["report"], link, "dart", DART_VERSION])
+            snapv = ["", "", ""] if catchup else [snap.get(ev["code"])[0], snap.get("KOSPI")[0], snap.get("SPX")[0]]
+            meas_rows.append([f"{sid}-0", sid, ts, "기업_공시", f"{ev['corp']} {ev['report']}", ev["direction"], 3,
+                              ev["code"], ev["corp"], ev["kind"], DART_VERSION] + [""] * 16 + ["대기", ts_run]
+                             + snapv + [""] * 6)
+    if errs and n_events == 0 and not sig_rows:
+        sheet.append("실행로그", [[ts_run, "dart", "", "", "", "", "", "; ".join(errs)[:300], ""]])
+        return 0
     sheet.append("신호로그", sig_rows)
     sheet.append("측정", meas_rows)
     sheet.set_state("dart_seen", seen)
-    sheet.append("실행로그", [[ts, "dart", f"공시 {len(events)}", len(sig_rows), len(meas_rows), "", "", "", ""]])
-    print(f"[dart] 공시 {len(events)}건 → 신규 신호 {len(sig_rows)}")
+    note = f"공시 {n_events}" + (f"(따라잡기 {n_catchup})" if n_catchup else "")
+    sheet.append("실행로그", [[ts_run, "dart", note, len(sig_rows), len(meas_rows), "", "", "; ".join(errs)[:300], ""]])
+    print(f"[dart] {note}건 → 신규 신호 {len(sig_rows)}")
     return len(sig_rows)
 
 
@@ -511,22 +524,58 @@ def main():
         from sheets import Sheet
         sheet = Sheet(cfg)
     t = now_kst()
+    # 1) 뉴스 수집·LLM 판단(H1). 실패해도 2)로 간다 — 2026-12-18 LLM 크레딧 소진 때 18시 DART·측정까지 같이 멈췄던 결함 수정.
+    collect_err = None
+    if a.mode in ("auto", "collect"):
+        if collect_paused(cfg):
+            print("[main] COLLECT_PAUSED → 뉴스 수집·LLM 판단 건너뜀(DART·측정·요약은 그대로)")
+        else:
+            try:
+                run_collect(cfg, sheet, a.mock_llm)
+            except Exception as e:
+                collect_err = e
+                _report_error(cfg, sheet, t, a.mode, e)
+    # 2) 18시: DART 신호 → 측정·요약 (LLM 무관, 비용 0)
     try:
-        if a.mode in ("auto", "collect"):
-            run_collect(cfg, sheet, a.mock_llm)
         if sheet and (a.mode == "measure" or (a.mode == "auto" and t.hour == cfg["MEASURE_HOUR_KST"])):
             if cfg.get("DART_API_KEY"):
                 run_dart(cfg, sheet, t)  # 측정 전에 기록 → 오늘 신호는 다음 거래일 종가부터 측정
             run_measure(cfg, sheet)
     except Exception as e:
-        print(_redact(traceback.format_exc(), cfg))
-        if sheet:
-            try:
-                sheet.append("실행로그", [[t.strftime("%Y-%m-%d %H:%M"), a.mode, "", "", "", "", "", _redact(f"{e}", cfg)[:500]]])
-            except Exception:
-                pass
-        telegram(cfg, f"[신호검증] 오류 {t:%m-%d %H:%M}: {_redact(str(e), cfg)[:300]}")
+        _report_error(cfg, sheet, t, a.mode, e)
         sys.exit(1)
+    if collect_err is not None:
+        sys.exit(1)
+
+
+def collect_paused(cfg):
+    """COLLECT_PAUSED=1(워크플로 env 또는 CONFIG_JSON): H1 뉴스 수집·LLM 호출만 중단. 비용 0 경로(DART·측정)는 계속."""
+    return str(cfg.get("COLLECT_PAUSED", "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+ALERT_REPEAT_HOURS = 6
+
+
+def _report_error(cfg, sheet, t, mode, e):
+    """오류를 Actions 로그·실행로그·텔레그램에 남긴다. 같은 오류가 이어지면(크레딧 소진 등) 텔레그램은 ALERT_REPEAT_HOURS마다 1번."""
+    print(_redact(traceback.format_exc(), cfg))
+    msg = _redact(f"{e}", cfg)
+    if sheet:
+        try:
+            sheet.append("실행로그", [[t.strftime("%Y-%m-%d %H:%M"), mode, "", "", "", "", "", msg[:500], ""]])
+        except Exception:
+            pass
+    head = msg[:80]
+    if sheet:
+        try:
+            last = sheet.get_state("last_alert", {}) or {}
+            if last.get("head") == head and (t - parse_kst(str(last.get("at")))).total_seconds() < ALERT_REPEAT_HOURS * 3600:
+                print("[telegram] 같은 오류 반복 → 알림 생략")
+                return
+            sheet.set_state("last_alert", {"head": head, "at": t.strftime("%Y-%m-%d %H:%M")})
+        except Exception:
+            pass
+    telegram(cfg, f"[신호검증] 오류 {t:%m-%d %H:%M}: {msg[:300]}\n(같은 오류는 {ALERT_REPEAT_HOURS}시간에 1번만 알립니다)")
 
 
 if __name__ == "__main__":
