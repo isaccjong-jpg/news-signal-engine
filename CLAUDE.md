@@ -14,6 +14,7 @@
 - **보고에는 원본 위치를 붙인다:** 실행 ID, 시트 탭·행 범위 등 사용자가 직접 열어 확인할 수 있는 경로를 함께 적는다.
 
 ## 실행 구조
+- **2026-12-23 사용자 지시로 엔진 중단 상태.** `signal.yml`·`keepalive.yml` 비활성화(disabled_manually). 재가동은 사용자 지시가 있을 때만(README "운영 기록"). 아래는 가동 당시 구조.
 - `signal.yml`: cron-job.org가 매시 7분(KST) workflow_dispatch 호출, mode=auto(18시 실행분에서 측정·일일요약). GitHub schedule은 지연돼서 안 씀. timeout 15분.
 - `keepalive.yml`: 공개 저장소 60일 비활동 시 워크플로 비활성화 방지(주 1회).
 - 공개 저장소라 Actions 분 한도 영향 없음 — 비용 병목은 **LLM API 예산(월 $100, Claude Max 크레딧)**. 매 실행 토큰·추정비용이 시트 `실행로그`와 `_state.usage_YYYY-MM`에 누적, 18시 요약에 월말 추정 표시.
